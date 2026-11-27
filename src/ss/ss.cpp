@@ -1033,6 +1033,12 @@ uint8 Automation_ReadMem8(uint32 addr)
   return (addr & 1) ? (w & 0xFF) : (w >> 8);
  }
 
+ else if (addr >= 0x02000000 && addr <= 0x04FFFFFF) {
+  // The cartridge slot (A-bus CS0/CS1): extended RAM, backup RAM, the cart ID at 04FFFFFF
+  uint16 DB = 0xFFFF;
+  CART_CS01_Read16_DB(addr & ~1, &DB);
+  return (addr & 1) ? (DB & 0xFF) : (DB >> 8);
+ }
  else if (addr >= 0x05C00000 && addr <= 0x05C7FFFF) {
   // VDP1 VRAM (512KB)
   return VDP1::PeekVRAM(addr - 0x05C00000);
@@ -1078,6 +1084,13 @@ static void Automation_UpdateCachedByte(uint32 addr, uint8 val)
 void Automation_WriteMem8(uint32 addr, uint8 val)
 {
  addr &= 0x0FFFFFFF; // Strip mirror bits
+
+ if (addr >= 0x02000000 && addr <= 0x04FFFFFF) {
+  // The cartridge slot, as a CPU byte store: the byte on its lane of the bus
+  uint16 DB = (addr & 1) ? val : (uint16)(val << 8);
+  CART_CS01_Write8_DB(addr, &DB);
+  return;
+ }
 
  if (addr >= 0x06000000 && addr <= 0x060FFFFF) {
   // WorkRAMH — stored as big-endian uint16 array
