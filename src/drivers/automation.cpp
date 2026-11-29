@@ -141,6 +141,9 @@
  *   status                     - Report current frame, pause state, etc.
  *   run                        - Free-run (unpause)
  *   pause                      - Pause emulation (blocking)
+ *   fast_link <port>           - Take requests on a TCP connection from 127.0.0.1:<port>
+ *                                instead of the action file: a frame or a game tick at a
+ *                                time, states kept in memory (see "Fast link" below)
  *
  * All ack responses include cycle=N seq=M appended by write_ack().
  * cycle= is absolute master SH-2 cycle count (int64); seq= is monotonic for change detection.
@@ -164,8 +167,16 @@
 #include <sstream>
 #include <sys/stat.h>
 #include <time.h>
+#include <memory>
 #ifdef WIN32
+#include <winsock2.h>
 #include <windows.h>
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <unistd.h>
 #endif
 
 #include <mednafen/mednafen.h>
@@ -789,6 +800,8 @@ static void close_wp_log(void)
  }
 }
 
+static void fl_open(int port);
+
 static void process_command(const std::string& line)
 {
  if (line.empty() || line[0] == '#')
@@ -919,6 +932,15 @@ static void process_command(const std::string& line)
  else if (cmd == "quit") {
   write_ack("ok quit");
   MainRequestExit();
+ }
+ else if (cmd == "fast_link") {
+  int port = 0;
+  iss >> port;
+  try {
+   fl_open(port);
+  } catch (std::exception& e) {
+   write_ack(std::string("error fast_link: ") + e.what());
+  }
  }
  else if (cmd == "dump_regs") {
   dump_registers();
@@ -2496,6 +2518,297 @@ static bool check_action_file(void)
 }
 
 
+// === Fast link ===
+//
+// For a tool that drives the emulator a frame or a game tick at a time and searches from saved
+// states (a driving bot learning a course): binary requests on a TCP connection, no files, no
+// polling. `fast_link <port>` listens on 127.0.0.1:<port>, acks, and waits for the tool to connect.
+// Each request is [u8 op][u32 payload length][payload], and gets a reply [u32 length][payload];
+// numbers are little-endian. Buttons are port 1's, in the BTN_* bit order.
+//
+//   'r' addr u32, n u32           -> n bytes of memory
+//   'w' addr u32, bytes           -> nothing; the bytes written as poke writes them
+//   's' slot u32                  -> u32 size; the state saved to a memory slot
+//   'l' slot u32                  -> nothing; the state loaded from the slot
+//   'g' slot u32                  -> the slot's state
+//   'p' slot u32, state           -> nothing; a state (from 'g') put into the slot
+//   'f' buttons u16, 0 u16, frames u32
+//                                 -> u64 frame count; the frames run with the buttons held
+//   't' buttons u16, width u16, watch u32, frames u32, reads u32, then (addr u32, n u32) each
+//                                 -> u32 frames run, then each read's bytes. Runs with the
+//                                    buttons held until the width-byte value at watch changes
+//                                    (a game's tick counter) or the frames have run.
+//   'i' path                      -> nothing; a screenshot
+//   'q'                           -> nothing; Mednafen exits
+//
+// The emulated machine stays still between requests, and nothing touches it there: the pause-time
+// SR.I fixup that frame_advance makes is not made, so a run is exactly what the requests say, and
+// the same requests from the same state give the same result. When the connection closes, Mednafen
+// exits, so a tool that dies leaves no emulator behind.
+
+#ifdef WIN32
+typedef SOCKET fl_socket;
+static const fl_socket FL_NONE = INVALID_SOCKET;
+static void fl_close(fl_socket s) { closesocket(s); }
+#else
+typedef int fl_socket;
+static const fl_socket FL_NONE = -1;
+static void fl_close(fl_socket s) { close(s); }
+#endif
+
+static fl_socket fl_conn = FL_NONE;
+static std::vector<std::unique_ptr<MemoryStream>> fl_slots;
+static bool fl_running = false;          // a run ('f' or 't') is under way
+static char fl_op;
+static uint32_t fl_width, fl_watch, fl_watch_from, fl_frames_run;
+static std::vector<std::pair<uint32_t, uint32_t>> fl_reads;
+
+static bool fl_recv(void* buf, size_t n)
+{
+ char* p = (char*)buf;
+ while (n) {
+  int got = recv(fl_conn, p, (int)std::min<size_t>(n, 1 << 20), 0);
+  if (got <= 0)
+   return false;
+  p += got;
+  n -= got;
+ }
+ return true;
+}
+
+static bool fl_send(const void* buf, size_t n)
+{
+ const char* p = (const char*)buf;
+ while (n) {
+  int sent = send(fl_conn, p, (int)std::min<size_t>(n, 1 << 20), 0);
+  if (sent <= 0)
+   return false;
+  p += sent;
+  n -= sent;
+ }
+ return true;
+}
+
+static bool fl_reply(const std::vector<uint8_t>& data)
+{
+ uint8_t len[4];
+ MDFN_en32lsb(len, (uint32)data.size());
+ return fl_send(len, 4) && (data.empty() || fl_send(data.data(), data.size()));
+}
+
+static uint32_t fl_read_watch(void)
+{
+ uint32_t v = 0;
+ for (uint32_t i = 0; i < fl_width; i++)
+  v = (v << 8) | MDFN_IEN_SS::Automation_ReadMem8(fl_watch + i);
+ return v;
+}
+
+static void fl_append_mem(std::vector<uint8_t>& out, uint32_t addr, uint32_t n)
+{
+ size_t at = out.size();
+ out.resize(at + n);
+ for (uint32_t i = 0; i < n; i++)
+  out[at + i] = MDFN_IEN_SS::Automation_ReadMem8(addr + i);
+}
+
+static MemoryStream* fl_slot(uint32_t slot)
+{
+ if (slot >= 4096)
+  throw std::runtime_error("slot out of range");
+ if (fl_slots.size() <= slot)
+  fl_slots.resize(slot + 1);
+ return fl_slots[slot].get();
+}
+
+static void fl_hang_up(void)
+{
+ if (fl_conn != FL_NONE)
+  fl_close(fl_conn);
+ fl_conn = FL_NONE;
+ fl_running = false;
+ fl_slots.clear();
+ fprintf(stderr, "Automation: fast link closed, exiting\n");
+ MainRequestExit();
+ automation_active = false;
+}
+
+// Serve requests until one runs frames (returns true) or the link closes (false).
+static bool fl_serve(void)
+{
+ while (fl_conn != FL_NONE) {
+  uint8_t head[5];
+  if (!fl_recv(head, 5)) {
+   fl_hang_up();
+   return false;
+  }
+  const uint32_t len = MDFN_de32lsb(head + 1);
+  std::vector<uint8_t> in(len), out;
+  if (len && !fl_recv(in.data(), len)) {
+   fl_hang_up();
+   return false;
+  }
+  auto u32 = [&](size_t at) -> uint32_t { return at + 4 <= in.size() ? MDFN_de32lsb(&in[at]) : 0; };
+  auto u16 = [&](size_t at) -> uint32_t { return at + 2 <= in.size() ? MDFN_de16lsb(&in[at]) : 0; };
+  try {
+   switch (head[0]) {
+   case 'r':
+    fl_append_mem(out, u32(0), std::min<uint32_t>(u32(4), 0x400000));
+    break;
+   case 'w':
+    for (size_t i = 4; i < in.size(); i++)
+     MDFN_IEN_SS::Automation_WriteMem8(u32(0) + (uint32_t)(i - 4), in[i]);
+    break;
+   case 's': {
+    fl_slot(u32(0));
+    std::unique_ptr<MemoryStream> ms(new MemoryStream(8 << 20));
+    MDFNSS_SaveSM(ms.get(), true);
+    out.resize(4);
+    MDFN_en32lsb(&out[0], (uint32)ms->size());
+    fl_slots[u32(0)] = std::move(ms);
+    break;
+   }
+   case 'l': {
+    MemoryStream* ms = fl_slot(u32(0));
+    if (!ms)
+     throw std::runtime_error("empty slot");
+    ms->rewind();
+    MDFNSS_LoadSM(ms, true);
+    break;
+   }
+   case 'g': {
+    MemoryStream* ms = fl_slot(u32(0));
+    if (!ms)
+     throw std::runtime_error("empty slot");
+    out.assign(ms->map(), ms->map() + ms->size());
+    break;
+   }
+   case 'p': {
+    fl_slot(u32(0));
+    std::unique_ptr<MemoryStream> ms(new MemoryStream(in.size() - 4, -1));
+    memcpy(ms->map(), &in[4], in.size() - 4);
+    fl_slots[u32(0)] = std::move(ms);
+    break;
+   }
+   case 'f':
+   case 't':
+    input_buttons = (uint16_t)u16(0);
+    input_override = true;
+    fl_op = head[0];
+    fl_frames_run = 0;
+    fl_reads.clear();
+    if (fl_op == 'f') {
+     fl_width = 0;
+     frames_to_advance = u32(4);
+    } else {
+     fl_width = std::min<uint32_t>(u16(2), 4);
+     fl_watch = u32(4);
+     frames_to_advance = u32(8);
+     for (uint32_t k = 0, n = u32(12); k < n && k < 64; k++)
+      fl_reads.push_back({ u32(16 + k * 8), std::min<uint32_t>(u32(20 + k * 8), 0x100000) });
+     fl_watch_from = fl_width ? fl_read_watch() : 0;
+    }
+    if (frames_to_advance <= 0) {
+     frames_to_advance = 0;
+     throw std::runtime_error("no frames to run");
+    }
+    fl_running = true;
+    return true;
+   case 'i': {
+    std::string path(in.begin(), in.end());
+    do_screenshot(path);
+    break;
+   }
+   case 'q':
+    fl_reply(out);
+    fl_hang_up();
+    return false;
+   default:
+    throw std::runtime_error("unknown request");
+   }
+  } catch (std::exception& e) {
+   // An error reply: length with the top bit set, then the message.
+   std::string msg = e.what();
+   uint8_t len4[4];
+   MDFN_en32lsb(len4, (uint32)msg.size() | 0x80000000);
+   if (!fl_send(len4, 4) || !fl_send(msg.data(), msg.size())) {
+    fl_hang_up();
+    return false;
+   }
+   continue;
+  }
+  if (!fl_reply(out)) {
+   fl_hang_up();
+   return false;
+  }
+ }
+ return false;
+}
+
+// Called each frame while the link is open: count the run under way, and when it's done, reply and
+// serve requests until the next run. Returns false once the link has closed.
+static bool fl_frame(void)
+{
+ if (fl_running) {
+  fl_frames_run++;
+  frames_to_advance--;
+  bool done = frames_to_advance <= 0 || (fl_width && fl_read_watch() != fl_watch_from);
+  if (!done)
+   return true;
+  frames_to_advance = 0;
+  fl_running = false;
+  std::vector<uint8_t> out;
+  if (fl_op == 'f') {
+   out.resize(8);
+   MDFN_en64lsb(&out[0], frame_counter);
+  } else {
+   out.resize(4);
+   MDFN_en32lsb(&out[0], fl_frames_run);
+   for (auto& r : fl_reads)
+    fl_append_mem(out, r.first, r.second);
+  }
+  if (!fl_reply(out)) {
+   fl_hang_up();
+   return false;
+  }
+ }
+ return fl_serve();
+}
+
+static void fl_open(int port)
+{
+#ifdef WIN32
+ static bool wsa;
+ if (!wsa) {
+  WSADATA wd;
+  if (WSAStartup(MAKEWORD(2, 2), &wd))
+   throw std::runtime_error("WSAStartup failed");
+  wsa = true;
+ }
+#endif
+ fl_socket ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+ if (ls == FL_NONE)
+  throw std::runtime_error("socket failed");
+ sockaddr_in sa;
+ memset(&sa, 0, sizeof(sa));
+ sa.sin_family = AF_INET;
+ sa.sin_port = htons((uint16_t)port);
+ sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+ if (bind(ls, (sockaddr*)&sa, sizeof(sa)) || listen(ls, 1)) {
+  fl_close(ls);
+  throw std::runtime_error("bind/listen failed");
+ }
+ write_ack("ok fast_link " + std::to_string(port));
+ fl_conn = accept(ls, nullptr, nullptr);
+ fl_close(ls);
+ if (fl_conn == FL_NONE)
+  throw std::runtime_error("accept failed");
+ int one = 1;
+ setsockopt(fl_conn, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+ fprintf(stderr, "Automation: fast link on port %d\n", port);
+}
+
+
 // === Public API ===
 
 void Automation_Init(const std::string& dir)
@@ -2600,6 +2913,12 @@ void Automation_Poll(const MDFN_Surface* surface, const MDFN_Rect* rect, const i
   }
  }
 
+ // While the fast link is open it has the emulator to itself
+ if (fl_conn != FL_NONE) {
+  fl_frame();
+  return;
+ }
+
  // Handle frame advance countdown
  if (frames_to_advance > 0) {
   frames_to_advance--;
@@ -2646,6 +2965,10 @@ void Automation_Poll(const MDFN_Surface* surface, const MDFN_Rect* rect, const i
   nanosleep(&ts, NULL);
 #endif
   check_action_file();
+  if (fl_conn != FL_NONE) {     // fast_link has just opened
+   fl_serve();
+   return;
+  }
   check_exit_requested();
  }
 }
